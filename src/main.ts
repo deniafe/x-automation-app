@@ -1,5 +1,6 @@
 import { app, BrowserWindow } from "electron";
 import path from "path";
+import { fork, ChildProcess } from "child_process";
 import {
   installExtension,
   REACT_DEVELOPER_TOOLS,
@@ -11,6 +12,41 @@ import { updateElectronApp, UpdateSourceType } from "update-electron-app";
 
 const inDevelopment = process.env.NODE_ENV === "development";
 
+let serverProcess: ChildProcess | null = null;
+
+/**
+ * 🔥 Spawn server.ts as a separate Node.js process
+ */
+function startServerProcess() {
+  const serverPath = inDevelopment
+    ? path.join(__dirname, "server.js") // Dev: compiled JS lives in same folder
+    : path.join(process.resourcesPath, "server.js"); // Prod: place server.js in /resources
+
+  console.log("Starting server process at:", serverPath);
+
+  serverProcess = fork(serverPath, [], {
+    env: { ...process.env },
+    stdio: "inherit",
+  });
+
+  serverProcess.on("error", (err) => {
+    console.error("❌ Server process error:", err);
+  });
+
+  serverProcess.on("exit", (code) => {
+    console.log("🛑 Server process exited with code:", code);
+  });
+}
+
+/** Kill the child server cleanly */
+function stopServerProcess() {
+  if (serverProcess) {
+    console.log("🔻 Stopping server process...");
+    serverProcess.kill("SIGTERM");
+    serverProcess = null;
+  }
+}
+
 function createWindow() {
   const preload = path.join(__dirname, "preload.js");
   const mainWindow = new BrowserWindow({
@@ -20,14 +56,13 @@ function createWindow() {
       devTools: inDevelopment,
       contextIsolation: true,
       nodeIntegration: true,
-      nodeIntegrationInSubFrames: false,
-
-      preload: preload,
+      preload,
     },
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "hidden",
     trafficLightPosition:
       process.platform === "darwin" ? { x: 5, y: 5 } : undefined,
   });
+
   ipcContext.setMainWindow(mainWindow);
 
   if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
@@ -68,18 +103,28 @@ async function setupORPC() {
   });
 }
 
+/** APP LIFECYCLE */
 app
   .whenReady()
+  .then(startServerProcess)
   .then(createWindow)
   .then(installExtensions)
   .then(checkForUpdates)
   .then(setupORPC);
 
-//osX only
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
+    stopServerProcess(); // Kill server
     app.quit();
   }
+});
+
+app.on("before-quit", () => {
+  stopServerProcess();
+});
+
+app.on("quit", () => {
+  stopServerProcess();
 });
 
 app.on("activate", () => {
@@ -87,4 +132,15 @@ app.on("activate", () => {
     createWindow();
   }
 });
-//osX only ends
+
+// Handle Ctrl+C when running locally
+process.on("SIGINT", () => {
+  stopServerProcess();
+  process.exit();
+});
+
+// Handle kill signals
+process.on("SIGTERM", () => {
+  stopServerProcess();
+  process.exit();
+});
